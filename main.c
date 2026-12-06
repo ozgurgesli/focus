@@ -1,96 +1,481 @@
+/*
+ * focus - reports the foreground application to an MQTT broker.
+ *
+ * Event driven: sleeps in GetMessage() and only wakes on
+ *   - a foreground window change (restarts the settle timer),
+ *   - the settle timer (reports the app if it changed),
+ *   - the network timer (keepalive / reconnect),
+ *   - sleep/resume and shutdown notifications.
+ *
+ * MQTT 3.1.1, QoS 0, publish only. The client is built in (a few packet
+ * types are all we need), so there are no extra libraries or threads.
+ */
 #define WIN32_LEAN_AND_MEAN
-#include <windows.h>
-#include <stdio.h>
-#include <string.h>
+#define _WIN32_WINNT 0x0601
 #include <winsock2.h>
-#include <psapi.h>
+#include <ws2tcpip.h>
+#include <windows.h>
 
-#include "mqtt.h"
+#define TIMER_SETTLE 1
+#define TIMER_NET    2
+#define NET_TICK_MS  30000
+#define KEEPALIVE_S  120
+#define PKT_MAX      4096
 
-#pragma comment(lib, "ws2_32.lib")
-#pragma comment(lib, "psapi.lib")
+/* ---------- configuration ---------- */
 
-#define BUF_SIZE 2048
+static WCHAR ini_path[MAX_PATH];
+static char  cfg_host[256];
+static char  cfg_port[8];
+static char  cfg_user[128];
+static char  cfg_pass[128];
+static char  cfg_topic[200];
+static char  cfg_status_topic[220];
+static char  cfg_client_id[64];
+static UINT  cfg_settle_ms;
+static DWORD cfg_idle_ms;
 
-char mqtt_host[128];
-int  mqtt_port;
-char mqtt_topic[128];
-int  interval_ms;
+static const char DEFAULT_INI[] =
+    "; focus.exe settings. Lines starting with ; are comments.\r\n"
+    "; Keep comments on their own line: Windows does not strip them after values.\r\n"
+    "\r\n"
+    "[mqtt]\r\n"
+    "host = hab.gesli.net\r\n"
+    "port = 1883\r\n"
+    "; Best practice: a Mosquitto user of its own that may only publish to ggpc/#\r\n"
+    "username = focus\r\n"
+    "password = CHANGEME\r\n"
+    "; State is published (retained) here as JSON.\r\n"
+    "; online/offline is published (retained) on <topic>/status.\r\n"
+    "topic = ggpc/activity/focus\r\n"
+    "\r\n"
+    "[general]\r\n"
+    "; An app must stay in front this many seconds before it is reported.\r\n"
+    "settle_seconds = 60\r\n"
+    "; No keyboard/mouse input for this many seconds = idle.\r\n"
+    "; A fullscreen app (game, video) is never reported as idle.\r\n"
+    "idle_seconds = 300\r\n";
 
-SOCKET sock;
-struct mqtt_client client;
-uint8_t sendbuf[BUF_SIZE];
-uint8_t recvbuf[BUF_SIZE];
+static void dbg(const char *s) { OutputDebugStringA("focus: "); OutputDebugStringA(s); OutputDebugStringA("\n"); }
 
-void read_config() {
-    GetPrivateProfileStringA("mqtt", "host", "", mqtt_host, 128, ".\\focus.ini");
-    mqtt_port = GetPrivateProfileIntA("mqtt", "port", 1883, ".\\focus.ini");
-    GetPrivateProfileStringA("mqtt", "topic", "pc/activity/focus", mqtt_topic, 128, ".\\focus.ini");
-    interval_ms = GetPrivateProfileIntA("general", "interval_ms", 1000, ".\\focus.ini");
+static void ini_utf8(const WCHAR *sec, const WCHAR *key, const WCHAR *def, char *out, int outsz)
+{
+    WCHAR w[256];
+    GetPrivateProfileStringW(sec, key, def, w, 256, ini_path);
+    if (!WideCharToMultiByte(CP_UTF8, 0, w, -1, out, outsz, NULL, NULL)) out[0] = 0;
 }
 
-void mqtt_open_connection() {
-    WSADATA wsa;
-    WSAStartup(MAKEWORD(2,2), &wsa);
+/* Returns 0 if the program should exit. */
+static int load_config(void)
+{
+    WCHAR *slash;
+    DWORD n = GetModuleFileNameW(NULL, ini_path, MAX_PATH);
+    if (!n || n >= MAX_PATH) return 0;
+    slash = wcsrchr(ini_path, L'\\');
+    if (!slash || (size_t)(slash - ini_path) + 10 >= MAX_PATH) return 0;
+    lstrcpyW(slash + 1, L"focus.ini");
 
-    struct sockaddr_in addr;
-    addr.sin_family = AF_INET;
-    addr.sin_port = htons(mqtt_port);
-    addr.sin_addr.s_addr = inet_addr(mqtt_host);
-
-    sock = socket(AF_INET, SOCK_STREAM, 0);
-    connect(sock, (struct sockaddr*)&addr, sizeof(addr));
-
-    mqtt_init(&client, sock, sendbuf, BUF_SIZE, recvbuf, BUF_SIZE, NULL);
-
-    mqtt_connect(&client,
-        "focus-client",
-        NULL, NULL, 0,
-        NULL, NULL,
-        0, 400
-    );
-}
-
-void mqtt_publish_state(const char *msg) {
-    mqtt_publish(&client, mqtt_topic, msg, strlen(msg), MQTT_PUBLISH_QOS_0);
-}
-
-int main() {
-    read_config();
-    mqtt_open_connection();
-
-    char last_app[MAX_PATH] = "";
-
-    while (1) {
-        mqtt_sync(&client);
-
-        HWND hwnd = GetForegroundWindow();
-        if (!hwnd) {
-            Sleep(interval_ms);
-            continue;
+    if (GetFileAttributesW(ini_path) == INVALID_FILE_ATTRIBUTES) {
+        HANDLE f = CreateFileW(ini_path, GENERIC_WRITE, 0, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
+        DWORD written;
+        if (f != INVALID_HANDLE_VALUE) {
+            WriteFile(f, DEFAULT_INI, sizeof(DEFAULT_INI) - 1, &written, NULL);
+            CloseHandle(f);
+            MessageBoxW(NULL,
+                L"A default focus.ini was created next to focus.exe.\n\n"
+                L"Put your MQTT password and settings in it, then start focus again.",
+                L"focus", MB_OK | MB_ICONINFORMATION);
+        } else {
+            MessageBoxW(NULL, L"Could not create focus.ini next to focus.exe.", L"focus", MB_OK | MB_ICONERROR);
         }
-
-        DWORD pid;
-        GetWindowThreadProcessId(hwnd, &pid);
-
-        HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ, FALSE, pid);
-        if (!h) {
-            Sleep(interval_ms);
-            continue;
-        }
-
-        char path[MAX_PATH] = "";
-        GetModuleFileNameExA(h, NULL, path, MAX_PATH);
-        CloseHandle(h);
-
-        char *exe = strrchr(path, '\\');
-        exe = exe ? exe + 1 : path;
-
-        if (strcmp(exe, last_app) != 0) {
-            strcpy(last_app, exe);
-            mqtt_publish_state(exe);
-        }
-
-        Sleep(interval_ms);
+        return 0;
     }
+
+    ini_utf8(L"mqtt", L"host", L"", cfg_host, sizeof cfg_host);
+    ini_utf8(L"mqtt", L"port", L"1883", cfg_port, sizeof cfg_port);
+    ini_utf8(L"mqtt", L"username", L"", cfg_user, sizeof cfg_user);
+    ini_utf8(L"mqtt", L"password", L"", cfg_pass, sizeof cfg_pass);
+    ini_utf8(L"mqtt", L"topic", L"ggpc/activity/focus", cfg_topic, sizeof cfg_topic);
+    wsprintfA(cfg_status_topic, "%s/status", cfg_topic);
+
+    cfg_settle_ms = GetPrivateProfileIntW(L"general", L"settle_seconds", 60, ini_path);
+    cfg_idle_ms   = GetPrivateProfileIntW(L"general", L"idle_seconds", 300, ini_path);
+    if (cfg_settle_ms < 1) cfg_settle_ms = 1;
+    if (cfg_settle_ms > 3600) cfg_settle_ms = 3600;
+    cfg_settle_ms *= 1000;
+    cfg_idle_ms *= 1000;
+
+    if (!cfg_host[0] || lstrcmpA(cfg_pass, "CHANGEME") == 0) {
+        MessageBoxW(NULL,
+            L"focus.ini still needs your settings.\n\n"
+            L"Put your MQTT host and password in focus.ini (next to focus.exe), then start focus again.",
+            L"focus", MB_OK | MB_ICONINFORMATION);
+        return 0;
+    }
+
+    {
+        char pc[MAX_COMPUTERNAME_LENGTH + 1];
+        DWORD len = sizeof pc;
+        if (!GetComputerNameA(pc, &len)) lstrcpyA(pc, "pc");
+        wsprintfA(cfg_client_id, "focus-%s", pc);
+    }
+    return 1;
+}
+
+/* ---------- minimal MQTT client ---------- */
+
+static SOCKET sock = INVALID_SOCKET;
+static int    awaiting_pong;
+static DWORD  last_tx_tick;
+
+static int put_str(unsigned char *p, const char *s, int len)
+{
+    p[0] = (unsigned char)(len >> 8);
+    p[1] = (unsigned char)(len & 0xff);
+    CopyMemory(p + 2, s, len);
+    return len + 2;
+}
+
+/* Prefix body[0..len) with a fixed header; body must start at buf+5. */
+static int finish_packet(unsigned char *buf, unsigned char type, int len, unsigned char **start)
+{
+    unsigned char hdr[5];
+    int h = 0, rem = len, i;
+    hdr[h++] = type;
+    do {
+        unsigned char b = rem % 128;
+        rem /= 128;
+        if (rem) b |= 0x80;
+        hdr[h++] = b;
+    } while (rem);
+    *start = buf + 5 - h;
+    for (i = 0; i < h; i++) (*start)[i] = hdr[i];
+    return len + h;
+}
+
+static void net_close(void)
+{
+    if (sock != INVALID_SOCKET) {
+        closesocket(sock);
+        sock = INVALID_SOCKET;
+    }
+    awaiting_pong = 0;
+}
+
+static int send_all(const unsigned char *p, int len)
+{
+    while (len > 0) {
+        int n = send(sock, (const char *)p, len, 0);
+        if (n <= 0) { net_close(); return 0; }
+        p += n;
+        len -= n;
+    }
+    last_tx_tick = GetTickCount();
+    return 1;
+}
+
+static int mqtt_publish(const char *topic, const char *payload, int retain)
+{
+    unsigned char buf[PKT_MAX], *start;
+    int tl = lstrlenA(topic), pl = lstrlenA(payload), len;
+    if (sock == INVALID_SOCKET) return 0;
+    if (5 + 2 + tl + pl > PKT_MAX) return 0;
+    len = put_str(buf + 5, topic, tl);
+    CopyMemory(buf + 5 + len, payload, pl);
+    len = finish_packet(buf, retain ? 0x31 : 0x30, len + pl, &start);
+    return send_all(start, len);
+}
+
+static int tcp_connect(void)
+{
+    struct addrinfo hints, *res = NULL, *ai;
+    ZeroMemory(&hints, sizeof hints);
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    if (getaddrinfo(cfg_host, cfg_port, &hints, &res) != 0) { dbg("dns failed"); return 0; }
+
+    for (ai = res; ai; ai = ai->ai_next) {
+        u_long nb = 1;
+        fd_set wf, ef;
+        struct timeval tv = { 5, 0 };
+        SOCKET s = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
+        if (s == INVALID_SOCKET) continue;
+
+        /* connect with a 5 s timeout instead of Windows' ~20 s */
+        ioctlsocket(s, FIONBIO, &nb);
+        connect(s, ai->ai_addr, (int)ai->ai_addrlen);
+        FD_ZERO(&wf); FD_SET(s, &wf);
+        FD_ZERO(&ef); FD_SET(s, &ef);
+        if (select(0, NULL, &wf, &ef, &tv) == 1 && FD_ISSET(s, &wf)) {
+            DWORD to = 5000;
+            nb = 0;
+            ioctlsocket(s, FIONBIO, &nb);
+            setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, (const char *)&to, sizeof to);
+            setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, (const char *)&to, sizeof to);
+            sock = s;
+            break;
+        }
+        closesocket(s);
+    }
+    freeaddrinfo(res);
+    return sock != INVALID_SOCKET;
+}
+
+static int mqtt_connect(void)
+{
+    unsigned char buf[PKT_MAX], *start, *p = buf + 5, ack[4];
+    unsigned char flags = 0x02 | 0x04 | 0x20; /* clean session, will, will retain */
+    int len, got = 0;
+
+    if (!tcp_connect()) return 0;
+
+    if (cfg_user[0]) flags |= 0x80;
+    if (cfg_pass[0]) flags |= 0x40;
+
+    p += put_str(p, "MQTT", 4);
+    *p++ = 4;               /* protocol level 3.1.1 */
+    *p++ = flags;
+    *p++ = KEEPALIVE_S >> 8;
+    *p++ = KEEPALIVE_S & 0xff;
+    p += put_str(p, cfg_client_id, lstrlenA(cfg_client_id));
+    p += put_str(p, cfg_status_topic, lstrlenA(cfg_status_topic));
+    p += put_str(p, "offline", 7);
+    if (cfg_user[0]) p += put_str(p, cfg_user, lstrlenA(cfg_user));
+    if (cfg_pass[0]) p += put_str(p, cfg_pass, lstrlenA(cfg_pass));
+
+    len = finish_packet(buf, 0x10, (int)(p - (buf + 5)), &start);
+    if (!send_all(start, len)) return 0;
+
+    while (got < 4) {
+        int n = recv(sock, (char *)ack + got, 4 - got, 0);
+        if (n <= 0) { dbg("no CONNACK"); net_close(); return 0; }
+        got += n;
+    }
+    if (ack[0] != 0x20 || ack[3] != 0) { dbg("broker refused connection (check username/password)"); net_close(); return 0; }
+
+    dbg("connected");
+    return mqtt_publish(cfg_status_topic, "online", 1);
+}
+
+/* Called every NET_TICK_MS: keepalive, dead-connection detection. */
+static void mqtt_service(void)
+{
+    u_long avail = 0;
+    if (sock == INVALID_SOCKET) return;
+
+    /* The broker only ever sends us PINGRESP; any bytes mean it is alive. */
+    if (ioctlsocket(sock, FIONREAD, &avail) == 0 && avail > 0) {
+        char tmp[64];
+        while (avail > 0) {
+            int n = recv(sock, tmp, avail > sizeof tmp ? (int)sizeof tmp : (int)avail, 0);
+            if (n <= 0) { net_close(); return; }
+            avail -= n;
+        }
+        awaiting_pong = 0;
+    }
+
+    if (awaiting_pong) { dbg("no PINGRESP, reconnecting"); net_close(); return; }
+
+    if (GetTickCount() - last_tx_tick >= (KEEPALIVE_S / 2) * 1000) {
+        static const unsigned char ping[2] = { 0xC0, 0x00 };
+        if (send_all(ping, 2)) awaiting_pong = 1;
+    }
+}
+
+static void mqtt_goodbye(void)
+{
+    static const unsigned char disc[2] = { 0xE0, 0x00 };
+    if (sock == INVALID_SOCKET) return;
+    mqtt_publish(cfg_status_topic, "offline", 1);
+    if (sock != INVALID_SOCKET) send_all(disc, 2);
+    net_close();
+}
+
+/* ---------- foreground app detection ---------- */
+
+static char last_sent[PKT_MAX];
+
+typedef struct { DWORD host_pid; DWORD pid; } uwp_find;
+
+static BOOL CALLBACK find_uwp_child(HWND child, LPARAM lp)
+{
+    uwp_find *f = (uwp_find *)lp;
+    DWORD pid = 0;
+    GetWindowThreadProcessId(child, &pid);
+    if (pid && pid != f->host_pid) { f->pid = pid; return FALSE; }
+    return TRUE;
+}
+
+static int exe_of_pid(DWORD pid, WCHAR *out, DWORD outsz)
+{
+    WCHAR path[MAX_PATH];
+    DWORD len = MAX_PATH;
+    HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    WCHAR *name;
+    if (!h) return 0;
+    if (!QueryFullProcessImageNameW(h, 0, path, &len)) { CloseHandle(h); return 0; }
+    CloseHandle(h);
+    name = wcsrchr(path, L'\\');
+    lstrcpynW(out, name ? name + 1 : path, outsz);
+    return 1;
+}
+
+static int is_fullscreen(HWND hwnd)
+{
+    RECT wr;
+    MONITORINFO mi;
+    HMONITOR mon;
+    WCHAR cls[32];
+    if (hwnd == GetDesktopWindow() || hwnd == GetShellWindow()) return 0;
+    if (GetClassNameW(hwnd, cls, 32) && (!lstrcmpW(cls, L"WorkerW") || !lstrcmpW(cls, L"Progman"))) return 0;
+    if (!GetWindowRect(hwnd, &wr)) return 0;
+    mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+    mi.cbSize = sizeof mi;
+    if (!GetMonitorInfoW(mon, &mi)) return 0;
+    return wr.left <= mi.rcMonitor.left && wr.top <= mi.rcMonitor.top &&
+           wr.right >= mi.rcMonitor.right && wr.bottom >= mi.rcMonitor.bottom;
+}
+
+/* Append s as a JSON string (with quotes) at *p, never past end. */
+static void json_str(char **p, char *end, const WCHAR *ws)
+{
+    char u[2048];
+    const char *s = u;
+    if (!WideCharToMultiByte(CP_UTF8, 0, ws, -1, u, sizeof u, NULL, NULL)) u[0] = 0;
+    if (*p < end) *(*p)++ = '"';
+    for (; *s && *p + 7 < end; s++) {
+        unsigned char c = (unsigned char)*s;
+        if (c == '"' || c == '\\') { *(*p)++ = '\\'; *(*p)++ = c; }
+        else if (c < 0x20) { wsprintfA(*p, "\\u%04x", c); *p += 6; }
+        else *(*p)++ = c;
+    }
+    if (*p < end) *(*p)++ = '"';
+}
+
+static void build_state(char *out, int outsz)
+{
+    WCHAR app[MAX_PATH] = L"", title[512] = L"";
+    HWND hwnd = GetForegroundWindow();
+    LASTINPUTINFO lii;
+    int full = 0, idle = 0;
+    char *p = out, *end = out + outsz - 64;
+
+    if (hwnd) {
+        DWORD pid = 0;
+        GetWindowTextW(hwnd, title, 512);
+        GetWindowThreadProcessId(hwnd, &pid);
+        if (pid && exe_of_pid(pid, app, MAX_PATH) && lstrcmpiW(app, L"ApplicationFrameHost.exe") == 0) {
+            /* Store apps: the frame belongs to a host; the real app is a child window. */
+            uwp_find f = { pid, 0 };
+            EnumChildWindows(hwnd, find_uwp_child, (LPARAM)&f);
+            if (f.pid) exe_of_pid(f.pid, app, MAX_PATH);
+        }
+        if (!app[0]) GetClassNameW(hwnd, app, MAX_PATH);  /* protected process: fall back to class */
+        full = is_fullscreen(hwnd);
+    }
+    if (!app[0]) lstrcpyW(app, L"none");
+
+    lii.cbSize = sizeof lii;
+    if (GetLastInputInfo(&lii) && GetTickCount() - lii.dwTime >= cfg_idle_ms) idle = !full;
+
+    lstrcpyA(p, "{\"app\":"); p += lstrlenA(p);
+    json_str(&p, end, app);
+    lstrcpyA(p, ",\"title\":"); p += lstrlenA(p);
+    json_str(&p, end, title);
+    wsprintfA(p, ",\"idle\":%s,\"fullscreen\":%s}", idle ? "true" : "false", full ? "true" : "false");
+}
+
+/* Publish the current state if it differs from what was last sent (or if force). */
+static void report(int force)
+{
+    char state[PKT_MAX - 300];
+    build_state(state, sizeof state);
+    if (!force && lstrcmpA(state, last_sent) == 0) return;
+    if (sock == INVALID_SOCKET) return;          /* sent on reconnect instead */
+    if (mqtt_publish(cfg_topic, state, 1)) {
+        lstrcpyA(last_sent, state);
+        dbg(state);
+    }
+}
+
+static void reconnect(void)
+{
+    net_close();
+    if (mqtt_connect()) report(1);
+}
+
+/* ---------- window / message loop ---------- */
+
+static HWND main_wnd;
+
+static void CALLBACK on_foreground(HWINEVENTHOOK hook, DWORD ev, HWND hwnd, LONG obj, LONG child, DWORD th, DWORD t)
+{
+    (void)hook; (void)ev; (void)hwnd; (void)obj; (void)child; (void)th; (void)t;
+    /* Restart the settle timer: quick alt-tabs never get reported. */
+    SetTimer(main_wnd, TIMER_SETTLE, cfg_settle_ms, NULL);
+}
+
+static LRESULT CALLBACK wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
+{
+    switch (msg) {
+    case WM_TIMER:
+        if (wp == TIMER_SETTLE) report(0);
+        else if (wp == TIMER_NET) {
+            if (sock == INVALID_SOCKET) reconnect();
+            else mqtt_service();
+        }
+        return 0;
+    case WM_POWERBROADCAST:
+        if (wp == PBT_APMSUSPEND) mqtt_goodbye();
+        else if (wp == PBT_APMRESUMEAUTOMATIC) reconnect();
+        return TRUE;
+    case WM_QUERYENDSESSION:
+        return TRUE;
+    case WM_ENDSESSION:
+        if (wp) mqtt_goodbye();
+        return 0;
+    }
+    return DefWindowProcW(h, msg, wp, lp);
+}
+
+int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmd, int show)
+{
+    WNDCLASSW wc;
+    WSADATA wsa;
+    MSG m;
+    HANDLE mutex;
+    (void)prev; (void)cmd; (void)show;
+
+    mutex = CreateMutexW(NULL, FALSE, L"Local\\focus-mqtt-reporter");
+    if (GetLastError() == ERROR_ALREADY_EXISTS) return 0;   /* already running */
+
+    if (!load_config()) return 0;
+    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) return 1;
+
+    /* Hidden top-level window: receives timers, sleep/resume and shutdown messages. */
+    ZeroMemory(&wc, sizeof wc);
+    wc.lpfnWndProc = wnd_proc;
+    wc.hInstance = inst;
+    wc.lpszClassName = L"focus-mqtt-reporter";
+    RegisterClassW(&wc);
+    main_wnd = CreateWindowExW(WS_EX_TOOLWINDOW, wc.lpszClassName, L"focus", WS_POPUP,
+                               0, 0, 0, 0, NULL, NULL, inst, NULL);
+    if (!main_wnd) return 1;
+
+    SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, NULL, on_foreground,
+                    0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+
+    reconnect();                                     /* reports the current app right away */
+    SetTimer(main_wnd, TIMER_SETTLE, cfg_settle_ms, NULL);
+    SetTimer(main_wnd, TIMER_NET, NET_TICK_MS, NULL);
+
+    while (GetMessageW(&m, NULL, 0, 0) > 0) {
+        TranslateMessage(&m);
+        DispatchMessageW(&m);
+    }
+
+    mqtt_goodbye();
+    WSACleanup();
+    CloseHandle(mutex);
+    return 0;
 }

@@ -6,17 +6,25 @@ on:
 
 jobs:
   build:
-    runs-on: windows-latest
+    # Cross-compiles with MinGW-w64; the result is a native, statically linked Windows exe.
+    runs-on: ubuntu-latest
 
     steps:
       - uses: actions/checkout@v4
 
+      - name: Install MinGW-w64
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq gcc-mingw-w64-x86-64
+
       - name: Build
         run: |
-          gcc main.c mqtt.c mqtt_pal.c -I. -o focus.exe -lws2_32 -lpsapi
+          x86_64-w64-mingw32-gcc -std=gnu11 -Wall -Wextra -Werror -Os -s -static \
+            -municode -mwindows main.c -o focus.exe -lws2_32
+          ls -l focus.exe
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
           name: focus
-          path: focus.exe
+          path: |
+            focus.exe
+            focus_sample.ini
