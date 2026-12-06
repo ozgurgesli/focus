@@ -7,6 +7,8 @@
  *   - the network timer (keepalive / reconnect),
  *   - sleep/resume and shutdown notifications.
  *
+ * Lives in the system tray (right-click: About, Close).
+ *
  * MQTT 3.1.1, QoS 0, publish only. The client is built in (a few packet
  * types are all we need), so there are no extra libraries or threads.
  */
@@ -15,12 +17,16 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
+#include <shellapi.h>
 
 #define TIMER_SETTLE 1
 #define TIMER_NET    2
 #define NET_TICK_MS  30000
 #define KEEPALIVE_S  120
 #define PKT_MAX      4096
+#define WM_TRAY      (WM_APP + 1)
+#define ID_ABOUT     1
+#define ID_CLOSE     2
 
 /* ---------- configuration ---------- */
 
@@ -407,6 +413,59 @@ static void reconnect(void)
 /* ---------- window / message loop ---------- */
 
 static HWND main_wnd;
+static UINT wm_taskbar_created;
+static int  tray_connected = -1;
+
+static void tray(DWORD action)
+{
+    NOTIFYICONDATAW nid;
+    ZeroMemory(&nid, sizeof nid);
+    nid.cbSize = sizeof nid;
+    nid.hWnd = main_wnd;
+    nid.uID = 1;
+    nid.uFlags = NIF_TIP;
+    if (action == NIM_ADD) {
+        nid.uFlags |= NIF_MESSAGE | NIF_ICON;
+        nid.uCallbackMessage = WM_TRAY;
+        nid.hIcon = LoadIconW(GetModuleHandleW(NULL), MAKEINTRESOURCEW(1));
+        if (!nid.hIcon) nid.hIcon = LoadIconW(NULL, (LPCWSTR)IDI_APPLICATION);
+    }
+    lstrcpyW(nid.szTip, sock != INVALID_SOCKET ? L"focus: connected" : L"focus: not connected");
+    Shell_NotifyIconW(action, &nid);
+}
+
+/* Refresh the tray tooltip only when the connection state changed. */
+static void tray_status(void)
+{
+    int c = sock != INVALID_SOCKET;
+    if (c != tray_connected) { tray_connected = c; tray(NIM_MODIFY); }
+}
+
+static void show_menu(void)
+{
+    POINT pt;
+    HMENU m = CreatePopupMenu();
+    AppendMenuW(m, MF_STRING, ID_ABOUT, L"About");
+    AppendMenuW(m, MF_SEPARATOR, 0, NULL);
+    AppendMenuW(m, MF_STRING, ID_CLOSE, L"Close");
+    GetCursorPos(&pt);
+    SetForegroundWindow(main_wnd);   /* so the menu closes when clicking elsewhere */
+    TrackPopupMenu(m, TPM_RIGHTBUTTON, pt.x, pt.y, 0, main_wnd, NULL);
+    PostMessageW(main_wnd, WM_NULL, 0, 0);
+    DestroyMenu(m);
+}
+
+static void show_about(void)
+{
+    static int open;
+    if (open) return;
+    open = 1;
+    MessageBoxW(main_wnd,
+        L"Focus sends the window title of the foreground window to an MQTT server for screen time tracking.\n\n"
+        L"Created by Ozgur Gesli, Dec 2026, Ankara",
+        L"About focus", MB_OK | MB_ICONINFORMATION);
+    open = 0;
+}
 
 static void CALLBACK on_foreground(HWINEVENTHOOK hook, DWORD ev, HWND hwnd, LONG obj, LONG child, DWORD th, DWORD t)
 {
@@ -424,15 +483,32 @@ static LRESULT CALLBACK wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
             if (sock == INVALID_SOCKET) reconnect();
             else mqtt_service();
         }
+        tray_status();
+        return 0;
+    case WM_TRAY:
+        if (lp == WM_RBUTTONUP || lp == WM_LBUTTONUP) show_menu();
+        return 0;
+    case WM_COMMAND:
+        if (LOWORD(wp) == ID_ABOUT) show_about();
+        else if (LOWORD(wp) == ID_CLOSE) DestroyWindow(h);
+        return 0;
+    case WM_DESTROY:
+        tray(NIM_DELETE);
+        PostQuitMessage(0);
         return 0;
     case WM_POWERBROADCAST:
         if (wp == PBT_APMSUSPEND) mqtt_goodbye();
         else if (wp == PBT_APMRESUMEAUTOMATIC) reconnect();
+        tray_status();
         return TRUE;
     case WM_QUERYENDSESSION:
         return TRUE;
     case WM_ENDSESSION:
         if (wp) mqtt_goodbye();
+        return 0;
+    }
+    if (msg == wm_taskbar_created && msg) {   /* Explorer restarted: put the icon back */
+        tray(NIM_ADD);
         return 0;
     }
     return DefWindowProcW(h, msg, wp, lp);
@@ -465,7 +541,10 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmd, int show)
     SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, NULL, on_foreground,
                     0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
 
+    wm_taskbar_created = RegisterWindowMessageW(L"TaskbarCreated");
     reconnect();                                     /* reports the current app right away */
+    tray(NIM_ADD);
+    tray_connected = sock != INVALID_SOCKET;
     SetTimer(main_wnd, TIMER_SETTLE, cfg_settle_ms, NULL);
     SetTimer(main_wnd, TIMER_NET, NET_TICK_MS, NULL);
 
