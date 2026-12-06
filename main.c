@@ -7,7 +7,7 @@
  *   - the network timer (keepalive / reconnect),
  *   - sleep/resume and shutdown notifications.
  *
- * Lives in the system tray (right-click: About, Close).
+ * Lives in the system tray (menu: Show log, Check for updates, About, Close).
  *
  * MQTT 3.1.1, QoS 0, publish only. The client is built in (a few packet
  * types are all we need), so there are no extra libraries or threads.
@@ -19,6 +19,7 @@
 #include <windows.h>
 #include <shellapi.h>
 #include <stdarg.h>
+#include <winhttp.h>
 
 #define TIMER_SETTLE 1
 #define TIMER_NET    2
@@ -31,10 +32,21 @@
 #define ID_ABOUT     1
 #define ID_CLOSE     2
 #define ID_LOG       3
+#define ID_UPDATE    4
+#define WM_UPDATE    (WM_APP + 2)
+
+#ifndef FOCUS_VERSION
+#define FOCUS_VERSION "dev"          /* release builds pass -DFOCUS_VERSION="1.2" */
+#endif
+#define UPDATE_REPO  "ozgurgesli/focus"
 
 /* ---------- configuration ---------- */
 
 static WCHAR ini_path[MAX_PATH];
+static HANDLE app_mutex;
+static volatile LONG update_busy;
+static void update_check(void);
+static void update_result(int r);
 static char  cfg_host[256];
 static char  cfg_port[8];
 static char  cfg_user[128];
@@ -177,7 +189,8 @@ static int load_config(void)
         if (!GetComputerNameA(pc, &len)) lstrcpyA(pc, "pc");
         wsprintfA(cfg_client_id, "focus-%s", pc);
     }
-    logfmt("started: broker %s:%s as '%s', settle %u s, idle %u s",
+    logfmt("focus %s started", FOCUS_VERSION);
+    logfmt("broker %s:%s as '%s', settle %u s, idle %u s",
          cfg_host, cfg_port, cfg_user, cfg_settle_ms / 1000, cfg_idle_ms / 1000);
     return 1;
 }
@@ -516,6 +529,20 @@ static void tray(DWORD action)
     Shell_NotifyIconW(action, &nid);
 }
 
+static void tray_balloon(const WCHAR *title, const WCHAR *text)
+{
+    NOTIFYICONDATAW nid;
+    ZeroMemory(&nid, sizeof nid);
+    nid.cbSize = sizeof nid;
+    nid.hWnd = main_wnd;
+    nid.uID = 1;
+    nid.uFlags = NIF_INFO;
+    nid.dwInfoFlags = NIIF_INFO;
+    lstrcpynW(nid.szInfoTitle, title, sizeof nid.szInfoTitle / sizeof nid.szInfoTitle[0]);
+    lstrcpynW(nid.szInfo, text, sizeof nid.szInfo / sizeof nid.szInfo[0]);
+    Shell_NotifyIconW(NIM_MODIFY, &nid);
+}
+
 /* Refresh the tray tooltip only when the connection state or failure reason changed. */
 static void tray_status(void)
 {
@@ -596,6 +623,7 @@ static void show_menu(void)
     POINT pt;
     HMENU m = CreatePopupMenu();
     AppendMenuW(m, MF_STRING, ID_LOG, L"Show log");
+    AppendMenuW(m, MF_STRING | (update_busy ? MF_GRAYED : 0), ID_UPDATE, L"Check for updates");
     AppendMenuW(m, MF_STRING, ID_ABOUT, L"About");
     AppendMenuW(m, MF_SEPARATOR, 0, NULL);
     AppendMenuW(m, MF_STRING, ID_CLOSE, L"Close");
@@ -613,9 +641,303 @@ static void show_about(void)
     open = 1;
     MessageBoxW(main_wnd,
         L"Focus sends the window title of the foreground window to an MQTT server for screen time tracking.\n\n"
+        L"Version " TEXT(FOCUS_VERSION) L"\n"
         L"Created by Ozgur Gesli, Dec 2026, Ankara",
         L"About focus", MB_OK | MB_ICONINFORMATION);
     open = 0;
+}
+
+/* ---------- update from GitHub Releases, only when asked from the tray ----------
+ *
+ * Check:    GET https://github.com/<repo>/releases/latest without following the redirect;
+ *           the Location header ends in /releases/tag/<tag>.
+ * Download: https://github.com/<repo>/releases/download/<tag>/focus.exe (redirects followed).
+ * Install:  a running exe can be renamed but not overwritten, so focus.exe -> focus.exe.old,
+ *           focus.exe.new -> focus.exe, start it with /updated, exit. The new copy deletes .old.
+ * winhttp.dll is loaded only for this and unloaded afterwards.
+ */
+
+enum { UPD_LATEST = 1, UPD_AVAILABLE, UPD_NO_RELEASE, UPD_FAILED, UPD_DOWNLOADED, UPD_BAD_FILE };
+
+static char  update_tag[64];
+static char  update_err[128];
+
+typedef HINTERNET (WINAPI *t_Open)(LPCWSTR, DWORD, LPCWSTR, LPCWSTR, DWORD);
+typedef HINTERNET (WINAPI *t_Connect)(HINTERNET, LPCWSTR, INTERNET_PORT, DWORD);
+typedef HINTERNET (WINAPI *t_OpenRequest)(HINTERNET, LPCWSTR, LPCWSTR, LPCWSTR, LPCWSTR, LPCWSTR *, DWORD);
+typedef BOOL (WINAPI *t_SetOption)(HINTERNET, DWORD, LPVOID, DWORD);
+typedef BOOL (WINAPI *t_SetTimeouts)(HINTERNET, int, int, int, int);
+typedef BOOL (WINAPI *t_SendRequest)(HINTERNET, LPCWSTR, DWORD, LPVOID, DWORD, DWORD, DWORD_PTR);
+typedef BOOL (WINAPI *t_ReceiveResponse)(HINTERNET, LPVOID);
+typedef BOOL (WINAPI *t_QueryHeaders)(HINTERNET, DWORD, LPCWSTR, LPVOID, LPDWORD, LPDWORD);
+typedef BOOL (WINAPI *t_ReadData)(HINTERNET, LPVOID, DWORD, LPDWORD);
+typedef BOOL (WINAPI *t_CloseHandle)(HINTERNET);
+
+/* One HTTPS GET to github.com. Returns the HTTP status, or 0 on a network error (update_err set). */
+static DWORD http_get(const WCHAR *path, int follow, WCHAR *location, DWORD locsz,
+                      char *buf, DWORD bufsz, DWORD *got)
+{
+    HMODULE dll = LoadLibraryW(L"winhttp.dll");
+    t_Open Open; t_Connect Connect; t_OpenRequest OpenRequest; t_SetOption SetOption;
+    t_SetTimeouts SetTimeouts; t_SendRequest SendRequest; t_ReceiveResponse ReceiveResponse;
+    t_QueryHeaders QueryHeaders; t_ReadData ReadData; t_CloseHandle Close;
+    HINTERNET ses = NULL, con = NULL, req = NULL;
+    DWORD status = 0, sz;
+
+    if (got) *got = 0;
+    if (!dll) { lstrcpyA(update_err, "winhttp.dll not available"); return 0; }
+    Open            = (t_Open)(void *)GetProcAddress(dll, "WinHttpOpen");
+    Connect         = (t_Connect)(void *)GetProcAddress(dll, "WinHttpConnect");
+    OpenRequest     = (t_OpenRequest)(void *)GetProcAddress(dll, "WinHttpOpenRequest");
+    SetOption       = (t_SetOption)(void *)GetProcAddress(dll, "WinHttpSetOption");
+    SetTimeouts     = (t_SetTimeouts)(void *)GetProcAddress(dll, "WinHttpSetTimeouts");
+    SendRequest     = (t_SendRequest)(void *)GetProcAddress(dll, "WinHttpSendRequest");
+    ReceiveResponse = (t_ReceiveResponse)(void *)GetProcAddress(dll, "WinHttpReceiveResponse");
+    QueryHeaders    = (t_QueryHeaders)(void *)GetProcAddress(dll, "WinHttpQueryHeaders");
+    ReadData        = (t_ReadData)(void *)GetProcAddress(dll, "WinHttpReadData");
+    Close           = (t_CloseHandle)(void *)GetProcAddress(dll, "WinHttpCloseHandle");
+    if (!Open || !Connect || !OpenRequest || !SetOption || !SetTimeouts || !SendRequest ||
+        !ReceiveResponse || !QueryHeaders || !ReadData || !Close) {
+        lstrcpyA(update_err, "winhttp.dll is missing functions");
+        FreeLibrary(dll);
+        return 0;
+    }
+
+    ses = Open(L"focus-updater", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+    if (ses) {
+        SetTimeouts(ses, 10000, 10000, 15000, 30000);
+        con = Connect(ses, L"github.com", INTERNET_DEFAULT_HTTPS_PORT, 0);
+    }
+    if (con) req = OpenRequest(con, L"GET", path, NULL, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE);
+    if (req && !follow) {
+        DWORD never = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
+        SetOption(req, WINHTTP_OPTION_REDIRECT_POLICY, &never, sizeof never);
+    }
+    if (req && SendRequest(req, WINHTTP_NO_ADDITIONAL_HEADERS, 0, WINHTTP_NO_REQUEST_DATA, 0, 0, 0) &&
+        ReceiveResponse(req, NULL)) {
+        sz = sizeof status;
+        QueryHeaders(req, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_HEADER_NAME_BY_INDEX,
+                     &status, &sz, WINHTTP_NO_HEADER_INDEX);
+        if (location) {
+            sz = locsz * sizeof(WCHAR);
+            if (!QueryHeaders(req, WINHTTP_QUERY_LOCATION, WINHTTP_HEADER_NAME_BY_INDEX, location, &sz,
+                              WINHTTP_NO_HEADER_INDEX))
+                location[0] = 0;
+        }
+        if (buf && status == 200) {
+            DWORD n;
+            for (;;) {
+                if (*got >= bufsz) { status = 413; break; }           /* larger than we accept */
+                if (!ReadData(req, buf + *got, bufsz - *got, &n)) { status = 0; break; }
+                if (n == 0) break;
+                *got += n;
+            }
+        }
+        if (!status) wsprintfA(update_err, "download interrupted (error %lu)", GetLastError());
+    } else {
+        wsprintfA(update_err, "could not reach github.com (error %lu)", GetLastError());
+    }
+    if (req) Close(req);
+    if (con) Close(con);
+    if (ses) Close(ses);
+    FreeLibrary(dll);
+    return status;
+}
+
+/* "v1.2.3" / "1.2" -> comparable number; anything else (e.g. "dev-abc1234") -> 0. */
+static unsigned long long version_value(const char *v)
+{
+    unsigned long long r = 0;
+    int part;
+    if (*v == 'v' || *v == 'V') v++;
+    if (*v < '0' || *v > '9') return 0;
+    for (part = 0; part < 3; part++) {
+        unsigned long n = 0;
+        while (*v >= '0' && *v <= '9') n = n * 10 + (*v++ - '0');
+        r = r * 100000 + (n > 99999 ? 99999 : n);
+        if (*v == '.') v++;
+    }
+    return r;
+}
+
+static void exe_paths(WCHAR *exe, WCHAR *old_exe, WCHAR *new_exe)
+{
+    GetModuleFileNameW(NULL, exe, MAX_PATH);
+    wsprintfW(old_exe, L"%s.old", exe);
+    wsprintfW(new_exe, L"%s.new", exe);
+}
+
+static DWORD WINAPI update_check_thread(LPVOID unused)
+{
+    WCHAR loc[512];
+    const WCHAR *t;
+    int r;
+    DWORD st;
+    (void)unused;
+
+    st = http_get(L"/" TEXT(UPDATE_REPO) L"/releases/latest", 0, loc, 512, NULL, 0, NULL);
+    t = (st >= 300 && st < 400) ? wcsstr(loc, L"/releases/tag/") : NULL;
+    if (!st) r = UPD_FAILED;
+    else if (!t) r = UPD_NO_RELEASE;
+    else {
+        WideCharToMultiByte(CP_UTF8, 0, t + 14, -1, update_tag, sizeof update_tag, NULL, NULL);
+        r = version_value(update_tag) > version_value(FOCUS_VERSION) ? UPD_AVAILABLE : UPD_LATEST;
+    }
+    PostMessageW(main_wnd, WM_UPDATE, r, 0);
+    return 0;
+}
+
+static DWORD WINAPI update_download_thread(LPVOID unused)
+{
+    WCHAR path[256], tag[64], exe[MAX_PATH], old_exe[MAX_PATH + 8], new_exe[MAX_PATH + 8];
+    const DWORD max = 8 * 1024 * 1024;
+    char *buf = VirtualAlloc(NULL, max, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    DWORD got = 0, st, e_lfanew, w;
+    int r = UPD_FAILED;
+    (void)unused;
+
+    if (buf) {
+        MultiByteToWideChar(CP_UTF8, 0, update_tag, -1, tag, 64);
+        wsprintfW(path, L"/" TEXT(UPDATE_REPO) L"/releases/download/%s/focus.exe", tag);
+        st = http_get(path, 1, NULL, 0, buf, max, &got);
+        if (st == 200) {
+            /* Must look like a real Windows program: MZ header pointing at a PE header. */
+            e_lfanew = got >= 0x40 ? *(DWORD *)(buf + 0x3C) : 0;
+            if (got < 10 * 1024 || buf[0] != 'M' || buf[1] != 'Z' || e_lfanew > got - 4 ||
+                lstrcmpA(buf + e_lfanew, "PE") != 0 || buf[e_lfanew + 2] || buf[e_lfanew + 3]) {
+                r = UPD_BAD_FILE;
+            } else {
+                HANDLE f;
+                exe_paths(exe, old_exe, new_exe);
+                f = CreateFileW(new_exe, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+                if (f != INVALID_HANDLE_VALUE) {
+                    BOOL ok = WriteFile(f, buf, got, &w, NULL) && w == got;
+                    CloseHandle(f);
+                    if (ok) r = UPD_DOWNLOADED;
+                    else { DeleteFileW(new_exe); lstrcpyA(update_err, "could not write focus.exe.new"); }
+                } else {
+                    lstrcpyA(update_err, "could not write next to focus.exe (folder not writable?)");
+                }
+            }
+        } else if (st) {
+            wsprintfA(update_err, "GitHub answered %lu for focus.exe in release %s", st, update_tag);
+        }
+        VirtualFree(buf, 0, MEM_RELEASE);
+    } else {
+        lstrcpyA(update_err, "out of memory");
+    }
+    PostMessageW(main_wnd, WM_UPDATE, r, 0);
+    return 0;
+}
+
+static void update_check(void)
+{
+    HANDLE t;
+    if (InterlockedExchange(&update_busy, 1)) return;
+    log_write("checking GitHub for a newer version", NULL);
+    t = CreateThread(NULL, 0, update_check_thread, NULL, 0, NULL);
+    if (t) CloseHandle(t); else update_busy = 0;
+}
+
+static void update_install(void)
+{
+    WCHAR exe[MAX_PATH], old_exe[MAX_PATH + 8], new_exe[MAX_PATH + 8], cmdline[MAX_PATH + 64];
+    STARTUPINFOW si;
+    PROCESS_INFORMATION pi;
+
+    exe_paths(exe, old_exe, new_exe);
+    DeleteFileW(old_exe);
+    if (!MoveFileExW(exe, old_exe, MOVEFILE_REPLACE_EXISTING)) {
+        DeleteFileW(new_exe);
+        log_write("update failed: could not rename focus.exe", NULL);
+        MessageBoxW(main_wnd, L"Could not replace focus.exe (is the folder read-only?). Nothing was changed.",
+                    L"focus update", MB_OK | MB_ICONWARNING);
+        return;
+    }
+    if (!MoveFileExW(new_exe, exe, 0)) {
+        MoveFileExW(old_exe, exe, 0);                     /* put the current version back */
+        DeleteFileW(new_exe);
+        log_write("update failed: could not move the new version into place", NULL);
+        MessageBoxW(main_wnd, L"Could not put the new version in place. Nothing was changed.",
+                    L"focus update", MB_OK | MB_ICONWARNING);
+        return;
+    }
+
+    logfmt("installed %s, restarting", update_tag);
+    mqtt_goodbye();
+    tray(NIM_DELETE);
+    CloseHandle(app_mutex);
+    app_mutex = NULL;
+
+    wsprintfW(cmdline, L"\"%s\" /updated " TEXT(FOCUS_VERSION), exe);
+    ZeroMemory(&si, sizeof si);
+    si.cb = sizeof si;
+    if (CreateProcessW(exe, cmdline, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi)) {
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+    } else {
+        MessageBoxW(NULL, L"focus was updated but could not restart itself. Please start focus.exe again.",
+                    L"focus update", MB_OK | MB_ICONINFORMATION);
+    }
+    DestroyWindow(main_wnd);                              /* ends the message loop */
+}
+
+static void update_result(int r)
+{
+    WCHAR msg[400], tag[64], err[128];
+    MultiByteToWideChar(CP_UTF8, 0, update_tag, -1, tag, 64);
+    MultiByteToWideChar(CP_UTF8, 0, update_err, -1, err, 128);
+
+    switch (r) {
+    case UPD_AVAILABLE:
+        logfmt("version %s is available", update_tag);
+        wsprintfW(msg, L"Version %s is available (you have " TEXT(FOCUS_VERSION) L").\n\n"
+                       L"Update now? focus will restart.", tag);
+        if (MessageBoxW(main_wnd, msg, L"focus update", MB_YESNO | MB_ICONQUESTION) == IDYES) {
+            HANDLE t;
+            logfmt("downloading %s", update_tag);
+            t = CreateThread(NULL, 0, update_download_thread, NULL, 0, NULL);
+            if (t) { CloseHandle(t); return; }            /* stays busy until the download finishes */
+        }
+        break;
+    case UPD_LATEST:
+        log_write("already up to date", NULL);
+        MessageBoxW(main_wnd, L"You have the latest version (" TEXT(FOCUS_VERSION) L").",
+                    L"focus update", MB_OK | MB_ICONINFORMATION);
+        break;
+    case UPD_NO_RELEASE:
+        log_write("no release published on GitHub yet", NULL);
+        MessageBoxW(main_wnd, L"No release has been published on GitHub yet.", L"focus update", MB_OK | MB_ICONINFORMATION);
+        break;
+    case UPD_DOWNLOADED:
+        update_install();
+        break;
+    case UPD_BAD_FILE:
+        log_write("update rejected: the download is not a valid program", NULL);
+        MessageBoxW(main_wnd, L"The downloaded file doesn't look like a valid program. Nothing was changed.",
+                    L"focus update", MB_OK | MB_ICONWARNING);
+        break;
+    default:
+        log_write("update failed: ", update_err);
+        wsprintfW(msg, L"Update check failed: %s.", err);
+        MessageBoxW(main_wnd, msg, L"focus update", MB_OK | MB_ICONWARNING);
+        break;
+    }
+    update_busy = 0;
+}
+
+/* At start: remove what an update left behind. Right after an update the old copy
+   may still be exiting, so keep trying for a few seconds. */
+static void update_cleanup(int just_updated)
+{
+    WCHAR exe[MAX_PATH], old_exe[MAX_PATH + 8], new_exe[MAX_PATH + 8];
+    int i;
+    exe_paths(exe, old_exe, new_exe);
+    DeleteFileW(new_exe);
+    for (i = 0; i < (just_updated ? 40 : 1); i++) {
+        if (DeleteFileW(old_exe) || GetLastError() == ERROR_FILE_NOT_FOUND) break;
+        Sleep(250);
+    }
 }
 
 static void CALLBACK on_foreground(HWINEVENTHOOK hook, DWORD ev, HWND hwnd, LONG obj, LONG child, DWORD th, DWORD t)
@@ -649,7 +971,11 @@ static LRESULT CALLBACK wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
     case WM_COMMAND:
         if (LOWORD(wp) == ID_ABOUT) show_about();
         else if (LOWORD(wp) == ID_LOG) show_log();
+        else if (LOWORD(wp) == ID_UPDATE) update_check();
         else if (LOWORD(wp) == ID_CLOSE) { log_write("closed from the tray menu", NULL); DestroyWindow(h); }
+        return 0;
+    case WM_UPDATE:
+        update_result((int)wp);
         return 0;
     case WM_DESTROY:
         tray(NIM_DELETE);
@@ -678,11 +1004,19 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmd, int show)
     WNDCLASSW wc;
     WSADATA wsa;
     MSG m;
-    HANDLE mutex;
-    (void)prev; (void)cmd; (void)show;
+    int updated = cmd && wcsstr(cmd, L"/updated") != NULL;
+    int tries;
+    (void)prev; (void)show;
 
-    mutex = CreateMutexW(NULL, FALSE, L"Local\\focus-mqtt-reporter");
-    if (GetLastError() == ERROR_ALREADY_EXISTS) return 0;   /* already running: the new copy just exits */
+    /* One copy only. Right after an update the old copy may still be exiting, so wait for it briefly. */
+    for (tries = 0; ; tries++) {
+        app_mutex = CreateMutexW(NULL, FALSE, L"Local\\focus-mqtt-reporter");
+        if (GetLastError() != ERROR_ALREADY_EXISTS) break;
+        CloseHandle(app_mutex);
+        if (!updated || tries >= 40) return 0;          /* already running: the new copy just exits */
+        Sleep(250);
+    }
+    update_cleanup(updated);
 
     if (!load_config()) return 0;
     if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) return 1;
@@ -704,6 +1038,15 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmd, int show)
     reconnect();                                     /* reports the current app right away */
     tray(NIM_ADD);
     tray_status();
+    if (updated) {
+        const WCHAR *from = wcsstr(cmd, L"/updated");
+        char f[32] = "?";
+        from += 8;
+        while (*from == L' ') from++;
+        WideCharToMultiByte(CP_UTF8, 0, from, -1, f, sizeof f, NULL, NULL);
+        logfmt("updated from %s to %s", f, FOCUS_VERSION);
+        tray_balloon(L"focus updated", L"Now running version " TEXT(FOCUS_VERSION) L".");
+    }
     SetTimer(main_wnd, TIMER_SETTLE, cfg_settle_ms, NULL);
     SetTimer(main_wnd, TIMER_NET, NET_TICK_MS, NULL);
 
@@ -714,6 +1057,6 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmd, int show)
 
     mqtt_goodbye();
     WSACleanup();
-    CloseHandle(mutex);
+    if (app_mutex) CloseHandle(app_mutex);
     return 0;
 }

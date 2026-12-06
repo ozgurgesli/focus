@@ -1,8 +1,17 @@
 name: Build focus.exe
 
+# Every push builds focus.exe (download it from the run's Artifacts).
+# Pushing a tag like v1.2 also publishes a GitHub Release with focus.exe attached:
+# that is what "Check for updates" in the tray menu looks at.
+
 on:
   push:
+    branches: ['**']
+    tags: ['v*']
   workflow_dispatch:
+
+permissions:
+  contents: write   # needed to create the release on tag pushes
 
 jobs:
   build:
@@ -15,17 +24,33 @@ jobs:
       - name: Install MinGW-w64
         run: sudo apt-get update -qq && sudo apt-get install -y -qq gcc-mingw-w64-x86-64
 
+      - name: Version
+        id: ver
+        run: |
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
+          else
+            echo "version=dev-${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Build
         run: |
           x86_64-w64-mingw32-windres res/focus.rc -O coff -o focus_res.o
           x86_64-w64-mingw32-gcc -std=gnu11 -Wall -Wextra -Werror -Os -s -static \
-            -municode -mwindows main.c focus_res.o -o focus.exe -lws2_32 -lshell32 -lgdi32
+            -municode -mwindows -DFOCUS_VERSION='"${{ steps.ver.outputs.version }}"' \
+            main.c focus_res.o -o focus.exe -lws2_32 -lshell32 -lgdi32
           ls -l focus.exe
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: focus
+          name: focus-${{ steps.ver.outputs.version }}
           path: |
             focus.exe
             focus_sample.ini
+
+      - name: Publish release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" focus.exe focus_sample.ini --title "focus $GITHUB_REF_NAME" --generate-notes
