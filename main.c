@@ -18,19 +18,24 @@
 #include <ws2tcpip.h>
 #include <windows.h>
 #include <shellapi.h>
+#include <stdarg.h>
 
 #define TIMER_SETTLE 1
 #define TIMER_NET    2
 #define NET_TICK_MS  30000
 #define KEEPALIVE_S  120
 #define PKT_MAX      4096
+#define LOG_MAX      (256 * 1024)   /* focus.log is moved to focus.log.1 past this */
 #define WM_TRAY      (WM_APP + 1)
 #define ID_ABOUT     1
 #define ID_CLOSE     2
+#define ID_LOG       3
 
 /* ---------- configuration ---------- */
 
 static WCHAR ini_path[MAX_PATH];
+static WCHAR log_path[MAX_PATH];
+static WCHAR log_old_path[MAX_PATH];
 static char  cfg_host[256];
 static char  cfg_port[8];
 static char  cfg_user[128];
@@ -62,7 +67,52 @@ static const char DEFAULT_INI[] =
     "; A fullscreen app (game, video) is never reported as idle.\r\n"
     "idle_seconds = 300\r\n";
 
-static void dbg(const char *s) { OutputDebugStringA("focus: "); OutputDebugStringA(s); OutputDebugStringA("\n"); }
+/* ---------- log: focus.log next to the exe, capped at LOG_MAX (one old copy kept) ---------- */
+
+static void log_write(const char *a, const char *b)
+{
+    char ts[32];
+    SYSTEMTIME t;
+    HANDLE f;
+    DWORD w;
+    WIN32_FILE_ATTRIBUTE_DATA fa;
+
+    OutputDebugStringA("focus: "); OutputDebugStringA(a); if (b) OutputDebugStringA(b); OutputDebugStringA("\n");
+    if (!log_path[0]) return;
+
+    if (GetFileAttributesExW(log_path, GetFileExInfoStandard, &fa) && fa.nFileSizeLow > LOG_MAX)
+        MoveFileExW(log_path, log_old_path, MOVEFILE_REPLACE_EXISTING);
+
+    f = CreateFileW(log_path, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
+                    OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (f == INVALID_HANDLE_VALUE) return;
+    GetLocalTime(&t);
+    wsprintfA(ts, "%04u-%02u-%02u %02u:%02u:%02u  ", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond);
+    WriteFile(f, ts, lstrlenA(ts), &w, NULL);
+    WriteFile(f, a, lstrlenA(a), &w, NULL);
+    if (b) WriteFile(f, b, lstrlenA(b), &w, NULL);
+    WriteFile(f, "\r\n", 2, &w, NULL);
+    CloseHandle(f);
+}
+
+static void logfmt(const char *fmt, ...)
+{
+    char buf[1024];
+    va_list ap;
+    va_start(ap, fmt);
+    wvsprintfA(buf, fmt, ap);
+    va_end(ap);
+    log_write(buf, NULL);
+}
+
+/* Connection failures repeat every retry; log each distinct one only once. */
+static char last_fail[160];
+static void log_fail(const char *msg)
+{
+    if (lstrcmpA(msg, last_fail) == 0) return;
+    lstrcpynA(last_fail, msg, sizeof last_fail);
+    log_write(msg, last_fail[0] ? "  (retrying every 30 s, repeats not logged)" : NULL);
+}
 
 static void ini_utf8(const WCHAR *sec, const WCHAR *key, const WCHAR *def, char *out, int outsz)
 {
@@ -80,6 +130,10 @@ static int load_config(void)
     slash = wcsrchr(ini_path, L'\\');
     if (!slash || (size_t)(slash - ini_path) + 10 >= MAX_PATH) return 0;
     lstrcpyW(slash + 1, L"focus.ini");
+    lstrcpynW(log_path, ini_path, MAX_PATH);
+    lstrcpyW(log_path + (slash - ini_path) + 1, L"focus.log");
+    lstrcpynW(log_old_path, ini_path, MAX_PATH);
+    lstrcpyW(log_old_path + (slash - ini_path) + 1, L"focus.log.1");
 
     if (GetFileAttributesW(ini_path) == INVALID_FILE_ATTRIBUTES) {
         HANDLE f = CreateFileW(ini_path, GENERIC_WRITE, 0, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
@@ -125,6 +179,8 @@ static int load_config(void)
         if (!GetComputerNameA(pc, &len)) lstrcpyA(pc, "pc");
         wsprintfA(cfg_client_id, "focus-%s", pc);
     }
+    logfmt("started: broker %s:%s as '%s', settle %u s, idle %u s",
+         cfg_host, cfg_port, cfg_user, cfg_settle_ms / 1000, cfg_idle_ms / 1000);
     return 1;
 }
 
@@ -172,7 +228,7 @@ static int send_all(const unsigned char *p, int len)
 {
     while (len > 0) {
         int n = send(sock, (const char *)p, len, 0);
-        if (n <= 0) { net_close(); return 0; }
+        if (n <= 0) { log_write("connection lost (send failed), reconnecting", NULL); net_close(); return 0; }
         p += n;
         len -= n;
     }
@@ -198,7 +254,12 @@ static int tcp_connect(void)
     ZeroMemory(&hints, sizeof hints);
     hints.ai_family = AF_UNSPEC;
     hints.ai_socktype = SOCK_STREAM;
-    if (getaddrinfo(cfg_host, cfg_port, &hints, &res) != 0) { dbg("dns failed"); return 0; }
+    if (getaddrinfo(cfg_host, cfg_port, &hints, &res) != 0) {
+        char m[160];
+        wsprintfA(m, "cannot resolve %s (network down or DNS error %d)", cfg_host, WSAGetLastError());
+        log_fail(m);
+        return 0;
+    }
 
     for (ai = res; ai; ai = ai->ai_next) {
         u_long nb = 1;
@@ -214,6 +275,8 @@ static int tcp_connect(void)
         FD_ZERO(&ef); FD_SET(s, &ef);
         if (select(0, NULL, &wf, &ef, &tv) == 1 && FD_ISSET(s, &wf)) {
             DWORD to = 5000;
+            int err = 0, el = sizeof err;
+            if (getsockopt(s, SOL_SOCKET, SO_ERROR, (char *)&err, &el) != 0 || err != 0) { closesocket(s); continue; }
             nb = 0;
             ioctlsocket(s, FIONBIO, &nb);
             setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, (const char *)&to, sizeof to);
@@ -224,7 +287,13 @@ static int tcp_connect(void)
         closesocket(s);
     }
     freeaddrinfo(res);
-    return sock != INVALID_SOCKET;
+    if (sock == INVALID_SOCKET) {
+        char m[160];
+        wsprintfA(m, "cannot reach %s:%s (no answer within 5 s, or connection refused)", cfg_host, cfg_port);
+        log_fail(m);
+        return 0;
+    }
+    return 1;
 }
 
 static int mqtt_connect(void)
@@ -254,12 +323,21 @@ static int mqtt_connect(void)
 
     while (got < 4) {
         int n = recv(sock, (char *)ack + got, 4 - got, 0);
-        if (n <= 0) { dbg("no CONNACK"); net_close(); return 0; }
+        if (n <= 0) { log_fail("connected, but the broker did not answer the login"); net_close(); return 0; }
         got += n;
     }
-    if (ack[0] != 0x20 || ack[3] != 0) { dbg("broker refused connection (check username/password)"); net_close(); return 0; }
+    if (ack[0] != 0x20 || ack[3] != 0) {
+        static const char *why[] = { "", "protocol version", "client id rejected", "server unavailable",
+                                     "bad username or password", "not authorized (check username/password)" };
+        char m[160];
+        wsprintfA(m, "broker refused the login: %s", (ack[0] == 0x20 && ack[3] <= 5) ? why[ack[3]] : "unexpected reply");
+        log_fail(m);
+        net_close();
+        return 0;
+    }
 
-    dbg("connected");
+    last_fail[0] = 0;
+    logfmt("connected to %s:%s", cfg_host, cfg_port);
     return mqtt_publish(cfg_status_topic, "online", 1);
 }
 
@@ -280,7 +358,7 @@ static void mqtt_service(void)
         awaiting_pong = 0;
     }
 
-    if (awaiting_pong) { dbg("no PINGRESP, reconnecting"); net_close(); return; }
+    if (awaiting_pong) { log_write("connection lost (no keepalive reply), reconnecting", NULL); net_close(); return; }
 
     if (GetTickCount() - last_tx_tick >= (KEEPALIVE_S / 2) * 1000) {
         static const unsigned char ping[2] = { 0xC0, 0x00 };
@@ -400,7 +478,7 @@ static void report(int force)
     if (sock == INVALID_SOCKET) return;          /* sent on reconnect instead */
     if (mqtt_publish(cfg_topic, state, 1)) {
         lstrcpyA(last_sent, state);
-        dbg(state);
+        log_write("sent ", state);
     }
 }
 
@@ -445,6 +523,7 @@ static void show_menu(void)
 {
     POINT pt;
     HMENU m = CreatePopupMenu();
+    AppendMenuW(m, MF_STRING, ID_LOG, L"Open log");
     AppendMenuW(m, MF_STRING, ID_ABOUT, L"About");
     AppendMenuW(m, MF_SEPARATOR, 0, NULL);
     AppendMenuW(m, MF_STRING, ID_CLOSE, L"Close");
@@ -469,7 +548,14 @@ static void show_about(void)
 
 static void CALLBACK on_foreground(HWINEVENTHOOK hook, DWORD ev, HWND hwnd, LONG obj, LONG child, DWORD th, DWORD t)
 {
-    (void)hook; (void)ev; (void)hwnd; (void)obj; (void)child; (void)th; (void)t;
+    WCHAR exe[MAX_PATH] = L"?";
+    char u[MAX_PATH * 3];
+    DWORD pid = 0;
+    (void)hook; (void)ev; (void)obj; (void)child; (void)th; (void)t;
+    if (hwnd) GetWindowThreadProcessId(hwnd, &pid);
+    if (pid) exe_of_pid(pid, exe, MAX_PATH);
+    if (WideCharToMultiByte(CP_UTF8, 0, exe, -1, u, sizeof u, NULL, NULL))
+        log_write("switched to ", u);
     /* Restart the settle timer: quick alt-tabs never get reported. */
     SetTimer(main_wnd, TIMER_SETTLE, cfg_settle_ms, NULL);
 }
@@ -490,21 +576,22 @@ static LRESULT CALLBACK wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         return 0;
     case WM_COMMAND:
         if (LOWORD(wp) == ID_ABOUT) show_about();
-        else if (LOWORD(wp) == ID_CLOSE) DestroyWindow(h);
+        else if (LOWORD(wp) == ID_LOG) ShellExecuteW(NULL, L"open", log_path, NULL, NULL, SW_SHOWNORMAL);
+        else if (LOWORD(wp) == ID_CLOSE) { log_write("closed from the tray menu", NULL); DestroyWindow(h); }
         return 0;
     case WM_DESTROY:
         tray(NIM_DELETE);
         PostQuitMessage(0);
         return 0;
     case WM_POWERBROADCAST:
-        if (wp == PBT_APMSUSPEND) mqtt_goodbye();
-        else if (wp == PBT_APMRESUMEAUTOMATIC) reconnect();
+        if (wp == PBT_APMSUSPEND) { log_write("going to sleep", NULL); mqtt_goodbye(); }
+        else if (wp == PBT_APMRESUMEAUTOMATIC) { log_write("woke up, reconnecting", NULL); reconnect(); }
         tray_status();
         return TRUE;
     case WM_QUERYENDSESSION:
         return TRUE;
     case WM_ENDSESSION:
-        if (wp) mqtt_goodbye();
+        if (wp) { log_write("Windows is shutting down", NULL); mqtt_goodbye(); }
         return 0;
     }
     if (msg == wm_taskbar_created && msg) {   /* Explorer restarted: put the icon back */

@@ -74,14 +74,28 @@ topic write ggpc/#
 `mosquitto.conf`) denies everything not listed. Add entries for your existing users (Tasmota, OctoPi,
 Home Assistant / openHAB) at the same time, e.g. `user tasmota` + `topic readwrite #`. Then restart Mosquitto.
 
-## Troubleshooting
+## Log
 
-focus writes short diagnostics (`connected`, `broker refused connection`, each published state) with
-`OutputDebugString`. To see them, run Microsoft's free
-[DebugView](https://learn.microsoft.com/sysinternals/downloads/debugview). Without a viewer attached,
-this costs nothing.
+focus writes `focus.log` next to the exe. Open it from the tray menu → **Open log**. Example:
 
-If the broker is unreachable, focus retries every 30 seconds. After sleep/resume it reconnects right away.
+```
+2026-12-06 19:40:02  started: broker hab.gesli.net:1883 as 'ozgur', settle 60 s, idle 300 s
+2026-12-06 19:40:02  connected to hab.gesli.net:1883
+2026-12-06 19:40:02  sent {"app":"explorer.exe","title":"focus","idle":false,"fullscreen":false}
+2026-12-06 19:41:10  switched to chrome.exe
+2026-12-06 19:41:15  switched to FlightSimulator.exe
+2026-12-06 19:42:15  sent {"app":"FlightSimulator.exe","title":"Microsoft Flight Simulator","idle":false,"fullscreen":true}
+2026-12-06 20:05:44  connection lost (no keepalive reply), reconnecting
+2026-12-06 20:06:14  cannot reach hab.gesli.net:1883 (no answer within 5 s, or connection refused)  (retrying every 30 s, repeats not logged)
+2026-12-06 20:09:44  connected to hab.gesli.net:1883
+```
+
+- **Events logged:** start, every foreground switch, every published state, connection problems, sleep/resume, close and shutdown.
+- **Retries:** if the broker is unreachable, focus retries every 30 seconds, but a repeated identical error is logged only once.
+- **Sleep/resume:** after waking from sleep it reconnects right away.
+- **Size cap:** past 256 KB, the log moves to `focus.log.1` and a new one starts, so at most ~512 KB is ever kept.
+- **DebugView:** the same lines also go to `OutputDebugString`, for Microsoft's free
+  [DebugView](https://learn.microsoft.com/sysinternals/downloads/debugview).
 
 ## Building
 
