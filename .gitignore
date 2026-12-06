@@ -1,3 +1,4 @@
 focus.ini
+focus.log*
 *.exe
 *.o
