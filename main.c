@@ -25,7 +25,8 @@
 #define NET_TICK_MS  30000
 #define KEEPALIVE_S  120
 #define PKT_MAX      4096
-#define LOG_MAX      (256 * 1024)   /* focus.log is moved to focus.log.1 past this */
+#define LOG_LINES    50             /* in-memory log, shown from the tray */
+#define LOG_LINE_MAX 300
 #define WM_TRAY      (WM_APP + 1)
 #define ID_ABOUT     1
 #define ID_CLOSE     2
@@ -34,8 +35,6 @@
 /* ---------- configuration ---------- */
 
 static WCHAR ini_path[MAX_PATH];
-static WCHAR log_path[MAX_PATH];
-static WCHAR log_old_path[MAX_PATH];
 static char  cfg_host[256];
 static char  cfg_port[8];
 static char  cfg_user[128];
@@ -67,32 +66,35 @@ static const char DEFAULT_INI[] =
     "; A fullscreen app (game, video) is never reported as idle.\r\n"
     "idle_seconds = 300\r\n";
 
-/* ---------- log: focus.log next to the exe, capped at LOG_MAX (one old copy kept) ---------- */
+/* ---------- log: last LOG_LINES events in memory, nothing on disk ---------- */
+
+static char log_buf[LOG_LINES][LOG_LINE_MAX];
+static int  log_next, log_count;
+static void log_window_refresh(void);
 
 static void log_write(const char *a, const char *b)
 {
-    char ts[32];
     SYSTEMTIME t;
-    HANDLE f;
-    DWORD w;
-    WIN32_FILE_ATTRIBUTE_DATA fa;
+    char *line = log_buf[log_next];
+    int n;
 
     OutputDebugStringA("focus: "); OutputDebugStringA(a); if (b) OutputDebugStringA(b); OutputDebugStringA("\n");
-    if (!log_path[0]) return;
 
-    if (GetFileAttributesExW(log_path, GetFileExInfoStandard, &fa) && fa.nFileSizeLow > LOG_MAX)
-        MoveFileExW(log_path, log_old_path, MOVEFILE_REPLACE_EXISTING);
-
-    f = CreateFileW(log_path, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
-                    OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
-    if (f == INVALID_HANDLE_VALUE) return;
     GetLocalTime(&t);
-    wsprintfA(ts, "%04u-%02u-%02u %02u:%02u:%02u  ", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond);
-    WriteFile(f, ts, lstrlenA(ts), &w, NULL);
-    WriteFile(f, a, lstrlenA(a), &w, NULL);
-    if (b) WriteFile(f, b, lstrlenA(b), &w, NULL);
-    WriteFile(f, "\r\n", 2, &w, NULL);
-    CloseHandle(f);
+    n = wsprintfA(line, "%02u-%02u %02u:%02u:%02u  ", t.wDay, t.wMonth, t.wHour, t.wMinute, t.wSecond);
+    lstrcpynA(line + n, a, LOG_LINE_MAX - n);
+    n = lstrlenA(line);
+    if (b) lstrcpynA(line + n, b, LOG_LINE_MAX - n);
+    n = lstrlenA(line);
+    if (n == LOG_LINE_MAX - 1) {                 /* truncated: mark it, without splitting a UTF-8 character */
+        n = LOG_LINE_MAX - 4;
+        while (n > 0 && ((unsigned char)line[n] & 0xC0) == 0x80) n--;
+        lstrcpyA(line + n, "...");
+    }
+
+    log_next = (log_next + 1) % LOG_LINES;
+    if (log_count < LOG_LINES) log_count++;
+    log_window_refresh();
 }
 
 static void logfmt(const char *fmt, ...)
@@ -130,10 +132,6 @@ static int load_config(void)
     slash = wcsrchr(ini_path, L'\\');
     if (!slash || (size_t)(slash - ini_path) + 10 >= MAX_PATH) return 0;
     lstrcpyW(slash + 1, L"focus.ini");
-    lstrcpynW(log_path, ini_path, MAX_PATH);
-    lstrcpyW(log_path + (slash - ini_path) + 1, L"focus.log");
-    lstrcpynW(log_old_path, ini_path, MAX_PATH);
-    lstrcpyW(log_old_path + (slash - ini_path) + 1, L"focus.log.1");
 
     if (GetFileAttributesW(ini_path) == INVALID_FILE_ATTRIBUTES) {
         HANDLE f = CreateFileW(ini_path, GENERIC_WRITE, 0, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
@@ -492,7 +490,7 @@ static void reconnect(void)
 
 static HWND main_wnd;
 static UINT wm_taskbar_created;
-static int  tray_connected = -1;
+static char tray_shown[160] = "\1";
 
 static void tray(DWORD action)
 {
@@ -508,22 +506,96 @@ static void tray(DWORD action)
         nid.hIcon = LoadIconW(GetModuleHandleW(NULL), MAKEINTRESOURCEW(1));
         if (!nid.hIcon) nid.hIcon = LoadIconW(NULL, (LPCWSTR)IDI_APPLICATION);
     }
-    lstrcpyW(nid.szTip, sock != INVALID_SOCKET ? L"focus: connected" : L"focus: not connected");
+    if (sock != INVALID_SOCKET) lstrcpyW(nid.szTip, L"focus: connected");
+    else {
+        WCHAR w[160] = L"", tip[200];
+        MultiByteToWideChar(CP_UTF8, 0, last_fail, -1, w, 160);
+        wsprintfW(tip, L"focus: not connected%s%s", w[0] ? L"\n" : L"", w);
+        lstrcpynW(nid.szTip, tip, sizeof nid.szTip / sizeof nid.szTip[0]);
+    }
     Shell_NotifyIconW(action, &nid);
 }
 
-/* Refresh the tray tooltip only when the connection state changed. */
+/* Refresh the tray tooltip only when the connection state or failure reason changed. */
 static void tray_status(void)
 {
-    int c = sock != INVALID_SOCKET;
-    if (c != tray_connected) { tray_connected = c; tray(NIM_MODIFY); }
+    char now[160];
+    if (sock != INVALID_SOCKET) lstrcpyA(now, "connected");
+    else lstrcpynA(now, last_fail, sizeof now);
+    if (lstrcmpA(now, tray_shown) != 0) { lstrcpyA(tray_shown, now); tray(NIM_MODIFY); }
+}
+
+/* ---------- log window ---------- */
+
+static HWND log_wnd, log_edit;
+static HFONT log_font;
+
+static void log_window_refresh(void)
+{
+    static WCHAR text[LOG_LINES * (LOG_LINE_MAX + 2)];
+    WCHAR *p = text;
+    int i, len;
+    if (!log_edit) return;
+    for (i = 0; i < log_count; i++) {
+        const char *line = log_buf[(log_next - log_count + i + LOG_LINES) % LOG_LINES];
+        int w = MultiByteToWideChar(CP_UTF8, 0, line, -1, p, LOG_LINE_MAX);
+        if (w > 0) p += w - 1;
+        *p++ = L'\r'; *p++ = L'\n';
+    }
+    *p = 0;
+    SetWindowTextW(log_edit, text);
+    len = GetWindowTextLengthW(log_edit);
+    SendMessageW(log_edit, EM_SETSEL, len, len);
+    SendMessageW(log_edit, EM_SCROLLCARET, 0, 0);
+}
+
+static LRESULT CALLBACK log_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
+{
+    switch (msg) {
+    case WM_CREATE:
+        log_edit = CreateWindowExW(0, L"EDIT", L"",
+            WS_CHILD | WS_VISIBLE | WS_VSCROLL | WS_HSCROLL | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | ES_AUTOHSCROLL,
+            0, 0, 0, 0, h, NULL, GetModuleHandleW(NULL), NULL);
+        if (!log_font) log_font = CreateFontW(-13, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY,
+                                              FIXED_PITCH, L"Consolas");
+        SendMessageW(log_edit, WM_SETFONT, (WPARAM)log_font, FALSE);
+        log_window_refresh();
+        return 0;
+    case WM_SIZE:
+        MoveWindow(log_edit, 0, 0, LOWORD(lp), HIWORD(lp), TRUE);
+        return 0;
+    case WM_DESTROY:
+        log_edit = NULL;
+        log_wnd = NULL;
+        return 0;
+    }
+    return DefWindowProcW(h, msg, wp, lp);
+}
+
+static void show_log(void)
+{
+    if (!log_wnd) {
+        WNDCLASSW wc;
+        ZeroMemory(&wc, sizeof wc);
+        wc.lpfnWndProc = log_proc;
+        wc.hInstance = GetModuleHandleW(NULL);
+        wc.hIcon = LoadIconW(wc.hInstance, MAKEINTRESOURCEW(1));
+        wc.hCursor = LoadCursorW(NULL, (LPCWSTR)IDC_ARROW);
+        wc.lpszClassName = L"focus-log";
+        RegisterClassW(&wc);           /* fails harmlessly if already registered */
+        log_wnd = CreateWindowExW(0, wc.lpszClassName, L"focus log (last 50 events)", WS_OVERLAPPEDWINDOW,
+                                  CW_USEDEFAULT, CW_USEDEFAULT, 900, 450, NULL, NULL, wc.hInstance, NULL);
+        if (!log_wnd) return;
+        ShowWindow(log_wnd, SW_SHOWNORMAL);
+    }
+    SetForegroundWindow(log_wnd);
 }
 
 static void show_menu(void)
 {
     POINT pt;
     HMENU m = CreatePopupMenu();
-    AppendMenuW(m, MF_STRING, ID_LOG, L"Open log");
+    AppendMenuW(m, MF_STRING, ID_LOG, L"Show log");
     AppendMenuW(m, MF_STRING, ID_ABOUT, L"About");
     AppendMenuW(m, MF_SEPARATOR, 0, NULL);
     AppendMenuW(m, MF_STRING, ID_CLOSE, L"Close");
@@ -576,7 +648,7 @@ static LRESULT CALLBACK wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         return 0;
     case WM_COMMAND:
         if (LOWORD(wp) == ID_ABOUT) show_about();
-        else if (LOWORD(wp) == ID_LOG) ShellExecuteW(NULL, L"open", log_path, NULL, NULL, SW_SHOWNORMAL);
+        else if (LOWORD(wp) == ID_LOG) show_log();
         else if (LOWORD(wp) == ID_CLOSE) { log_write("closed from the tray menu", NULL); DestroyWindow(h); }
         return 0;
     case WM_DESTROY:
@@ -610,7 +682,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmd, int show)
     (void)prev; (void)cmd; (void)show;
 
     mutex = CreateMutexW(NULL, FALSE, L"Local\\focus-mqtt-reporter");
-    if (GetLastError() == ERROR_ALREADY_EXISTS) return 0;   /* already running */
+    if (GetLastError() == ERROR_ALREADY_EXISTS) return 0;   /* already running: the new copy just exits */
 
     if (!load_config()) return 0;
     if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) return 1;
@@ -631,7 +703,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmd, int show)
     wm_taskbar_created = RegisterWindowMessageW(L"TaskbarCreated");
     reconnect();                                     /* reports the current app right away */
     tray(NIM_ADD);
-    tray_connected = sock != INVALID_SOCKET;
+    tray_status();
     SetTimer(main_wnd, TIMER_SETTLE, cfg_settle_ms, NULL);
     SetTimer(main_wnd, TIMER_NET, NET_TICK_MS, NULL);
 
