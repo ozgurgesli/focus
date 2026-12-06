@@ -3,7 +3,7 @@
 A tiny Windows background app that reports which application you are using to an MQTT broker,
 for screen-time logging and home automation.
 
-- **One ~55 KB exe** plus `focus.ini`. No installer, no runtime, no DLLs beyond what Windows ships.
+- **One ~38 KB exe** plus `focus.ini`. No installer, no runtime, no DLLs beyond what Windows ships.
 - **Event driven:** it sleeps until the foreground window changes. No polling loop, no threads,
   ~0% CPU and a working set of about 1–2 MB, so it stays out of the way of games.
 - **Tray icon only:** click it for **Show log**, **Update**, **About** and **Close**. Hovering shows whether it is connected to the broker, and why not if it isn't.

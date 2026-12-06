@@ -1,5 +1,5 @@
-"""Generates res/focus.ico: a focus-target ring (16, 24, 32, 48 px). Run: python3 res/make_icon.py"""
-import struct, math, os
+"""Generates res/focus.ico: a focus-target ring (16, 24, 32, 48 px, PNG-compressed). Run: python3 res/make_icon.py"""
+import struct, math, os, zlib
 
 def image(n):
     px = []
@@ -20,8 +20,18 @@ def image(n):
     hdr = struct.pack('<IiiHHIIiiII', 40, n, n * 2, 1, 32, 0, len(xor) + len(andmask), 0, 0, 0, 0)
     return hdr + xor + andmask
 
+def png(n):
+    """Same pixels as image(), PNG-compressed (Windows Vista+ reads PNG icon entries)."""
+    raw = image(n)[40:40 + n * n * 4]
+    rows = [raw[i * n * 4:(i + 1) * n * 4] for i in range(n)][::-1]      # BMP is bottom-up, PNG top-down
+    data = b''.join(b'\0' + bytes(r[j + k] for j in range(0, len(r), 4) for k in (2, 1, 0, 3)) for r in rows)
+    def chunk(t, d):
+        return struct.pack('>I', len(d)) + t + d + struct.pack('>I', zlib.crc32(t + d) & 0xffffffff)
+    return (b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', struct.pack('>IIBBBBB', n, n, 8, 6, 0, 0, 0))
+            + chunk(b'IDAT', zlib.compress(data, 9)) + chunk(b'IEND', b''))
+
 sizes = [16, 24, 32, 48]
-imgs = [image(n) for n in sizes]
+imgs = [png(n) for n in sizes]
 out = struct.pack('<HHH', 0, 1, len(sizes))
 off = 6 + 16 * len(sizes)
 for n, im in zip(sizes, imgs):
