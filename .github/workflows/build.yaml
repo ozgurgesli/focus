@@ -17,8 +17,9 @@ jobs:
 
       - name: Build
         run: |
+          x86_64-w64-mingw32-windres res/focus.rc -O coff -o focus_res.o
           x86_64-w64-mingw32-gcc -std=gnu11 -Wall -Wextra -Werror -Os -s -static \
-            -municode -mwindows main.c -o focus.exe -lws2_32
+            -municode -mwindows main.c focus_res.o -o focus.exe -lws2_32 -lshell32
           ls -l focus.exe
 
       - name: Upload artifact
