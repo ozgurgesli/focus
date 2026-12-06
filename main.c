@@ -7,7 +7,7 @@
  *   - the network timer (keepalive / reconnect),
  *   - sleep/resume and shutdown notifications.
  *
- * Lives in the system tray (menu: Show log, Check for updates, About, Close).
+ * Lives in the system tray (menu: Show log, Update, About, Close).
  *
  * MQTT 3.1.1, QoS 0, publish only. The client is built in (a few packet
  * types are all we need), so there are no extra libraries or threads.
@@ -36,7 +36,7 @@
 #define WM_UPDATE    (WM_APP + 2)
 
 #ifndef FOCUS_VERSION
-#define FOCUS_VERSION "dev"          /* release builds pass -DFOCUS_VERSION="1.2" */
+#define FOCUS_VERSION "dev"          /* CI passes -DFOCUS_VERSION="major.minor.build" */
 #endif
 #define UPDATE_REPO  "ozgurgesli/focus"
 
@@ -623,7 +623,7 @@ static void show_menu(void)
     POINT pt;
     HMENU m = CreatePopupMenu();
     AppendMenuW(m, MF_STRING, ID_LOG, L"Show log");
-    AppendMenuW(m, MF_STRING | (update_busy ? MF_GRAYED : 0), ID_UPDATE, L"Check for updates");
+    AppendMenuW(m, MF_STRING | (update_busy ? MF_GRAYED : 0), ID_UPDATE, L"Update");
     AppendMenuW(m, MF_STRING, ID_ABOUT, L"About");
     AppendMenuW(m, MF_SEPARATOR, 0, NULL);
     AppendMenuW(m, MF_STRING, ID_CLOSE, L"Close");
@@ -652,8 +652,7 @@ static void show_about(void)
  * Check:    GET https://github.com/<repo>/releases/latest without following the redirect;
  *           the Location header ends in /releases/tag/<tag>.
  * Download: https://github.com/<repo>/releases/download/<tag>/focus.exe (redirects followed).
- * Install:  a running exe can be renamed but not overwritten, so focus.exe -> focus.exe.old,
- *           focus.exe.new -> focus.exe, start it with /updated, exit. The new copy deletes .old.
+ * Install:  saved as focus.exe.new; swapped in the next time focus starts (update_apply_pending).
  * winhttp.dll is loaded only for this and unloaded afterwards.
  */
 
@@ -839,48 +838,7 @@ static void update_check(void)
     if (t) CloseHandle(t); else update_busy = 0;
 }
 
-static void update_install(void)
-{
-    WCHAR exe[MAX_PATH], old_exe[MAX_PATH + 8], new_exe[MAX_PATH + 8], cmdline[MAX_PATH + 64];
-    STARTUPINFOW si;
-    PROCESS_INFORMATION pi;
-
-    exe_paths(exe, old_exe, new_exe);
-    DeleteFileW(old_exe);
-    if (!MoveFileExW(exe, old_exe, MOVEFILE_REPLACE_EXISTING)) {
-        DeleteFileW(new_exe);
-        log_write("update failed: could not rename focus.exe", NULL);
-        MessageBoxW(main_wnd, L"Could not replace focus.exe (is the folder read-only?). Nothing was changed.",
-                    L"focus update", MB_OK | MB_ICONWARNING);
-        return;
-    }
-    if (!MoveFileExW(new_exe, exe, 0)) {
-        MoveFileExW(old_exe, exe, 0);                     /* put the current version back */
-        DeleteFileW(new_exe);
-        log_write("update failed: could not move the new version into place", NULL);
-        MessageBoxW(main_wnd, L"Could not put the new version in place. Nothing was changed.",
-                    L"focus update", MB_OK | MB_ICONWARNING);
-        return;
-    }
-
-    logfmt("installed %s, restarting", update_tag);
-    mqtt_goodbye();
-    tray(NIM_DELETE);
-    CloseHandle(app_mutex);
-    app_mutex = NULL;
-
-    wsprintfW(cmdline, L"\"%s\" /updated " TEXT(FOCUS_VERSION), exe);
-    ZeroMemory(&si, sizeof si);
-    si.cb = sizeof si;
-    if (CreateProcessW(exe, cmdline, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi)) {
-        CloseHandle(pi.hThread);
-        CloseHandle(pi.hProcess);
-    } else {
-        MessageBoxW(NULL, L"focus was updated but could not restart itself. Please start focus.exe again.",
-                    L"focus update", MB_OK | MB_ICONINFORMATION);
-    }
-    DestroyWindow(main_wnd);                              /* ends the message loop */
-}
+static char staged_tag[64];   /* version waiting in focus.exe.new */
 
 static void update_result(int r)
 {
@@ -890,19 +848,26 @@ static void update_result(int r)
 
     switch (r) {
     case UPD_AVAILABLE:
-        logfmt("version %s is available", update_tag);
-        wsprintfW(msg, L"Version %s is available (you have " TEXT(FOCUS_VERSION) L").\n\n"
-                       L"Update now? focus will restart.", tag);
-        if (MessageBoxW(main_wnd, msg, L"focus update", MB_YESNO | MB_ICONQUESTION) == IDYES) {
+        if (lstrcmpA(update_tag, staged_tag) == 0) {   /* already downloaded earlier */
+            wsprintfW(msg, L"New version %s downloaded.\n\nRestart focus to update.", tag);
+            MessageBoxW(main_wnd, msg, L"focus update", MB_OK | MB_ICONINFORMATION);
+            break;
+        } else {
             HANDLE t;
             logfmt("downloading %s", update_tag);
             t = CreateThread(NULL, 0, update_download_thread, NULL, 0, NULL);
             if (t) { CloseHandle(t); return; }            /* stays busy until the download finishes */
+            lstrcpyA(update_err, "could not start the download");
         }
+        /* fall through */
+    default:
+        log_write("update failed: ", update_err);
+        wsprintfW(msg, L"Update failed: %s.", err);
+        MessageBoxW(main_wnd, msg, L"focus update", MB_OK | MB_ICONWARNING);
         break;
     case UPD_LATEST:
-        log_write("already up to date", NULL);
-        MessageBoxW(main_wnd, L"You have the latest version (" TEXT(FOCUS_VERSION) L").",
+        log_write("up to date already", NULL);
+        MessageBoxW(main_wnd, L"Up to date already (version " TEXT(FOCUS_VERSION) L").",
                     L"focus update", MB_OK | MB_ICONINFORMATION);
         break;
     case UPD_NO_RELEASE:
@@ -910,34 +875,60 @@ static void update_result(int r)
         MessageBoxW(main_wnd, L"No release has been published on GitHub yet.", L"focus update", MB_OK | MB_ICONINFORMATION);
         break;
     case UPD_DOWNLOADED:
-        update_install();
+        lstrcpyA(staged_tag, update_tag);
+        logfmt("downloaded %s, it will be installed when focus restarts", update_tag);
+        wsprintfW(msg, L"New version %s downloaded.\n\nRestart focus to update.", tag);
+        MessageBoxW(main_wnd, msg, L"focus update", MB_OK | MB_ICONINFORMATION);
         break;
     case UPD_BAD_FILE:
         log_write("update rejected: the download is not a valid program", NULL);
         MessageBoxW(main_wnd, L"The downloaded file doesn't look like a valid program. Nothing was changed.",
                     L"focus update", MB_OK | MB_ICONWARNING);
         break;
-    default:
-        log_write("update failed: ", update_err);
-        wsprintfW(msg, L"Update check failed: %s.", err);
-        MessageBoxW(main_wnd, msg, L"focus update", MB_OK | MB_ICONWARNING);
-        break;
     }
     update_busy = 0;
 }
 
-/* At start: remove what an update left behind. Right after an update the old copy
-   may still be exiting, so keep trying for a few seconds. */
-static void update_cleanup(int just_updated)
+/* At start, before anything else. If a downloaded focus.exe.new is waiting: swap it in
+ * (a running exe can be renamed, not overwritten), start it with /updated and return 1
+ * so this copy exits. Otherwise remove what an earlier update left behind and return 0. */
+static int update_apply_pending(int just_updated)
 {
-    WCHAR exe[MAX_PATH], old_exe[MAX_PATH + 8], new_exe[MAX_PATH + 8];
+    WCHAR exe[MAX_PATH], old_exe[MAX_PATH + 8], new_exe[MAX_PATH + 8], cmdline[MAX_PATH + 64];
+    STARTUPINFOW si;
+    PROCESS_INFORMATION pi;
     int i;
+
     exe_paths(exe, old_exe, new_exe);
-    DeleteFileW(new_exe);
-    for (i = 0; i < (just_updated ? 40 : 1); i++) {
-        if (DeleteFileW(old_exe) || GetLastError() == ERROR_FILE_NOT_FOUND) break;
-        Sleep(250);
+
+    if (GetFileAttributesW(new_exe) == INVALID_FILE_ATTRIBUTES) {
+        /* Right after an update the old copy may still be exiting: keep trying for a few seconds. */
+        for (i = 0; i < (just_updated ? 40 : 1); i++) {
+            if (DeleteFileW(old_exe) || GetLastError() == ERROR_FILE_NOT_FOUND) break;
+            Sleep(250);
+        }
+        return 0;
     }
+
+    DeleteFileW(old_exe);
+    if (!MoveFileExW(exe, old_exe, MOVEFILE_REPLACE_EXISTING)) {
+        DeleteFileW(new_exe);                              /* can't install it: don't retry every start */
+        return 0;
+    }
+    if (!MoveFileExW(new_exe, exe, 0)) {
+        MoveFileExW(old_exe, exe, 0);                      /* put the current version back */
+        DeleteFileW(new_exe);
+        return 0;
+    }
+
+    wsprintfW(cmdline, L"\"%s\" /updated " TEXT(FOCUS_VERSION), exe);
+    ZeroMemory(&si, sizeof si);
+    si.cb = sizeof si;
+    if (!CreateProcessW(exe, cmdline, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi))
+        return 0;                                          /* keep running; the new exe is used next start */
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return 1;
 }
 
 static void CALLBACK on_foreground(HWINEVENTHOOK hook, DWORD ev, HWND hwnd, LONG obj, LONG child, DWORD th, DWORD t)
@@ -1016,7 +1007,10 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmd, int show)
         if (!updated || tries >= 40) return 0;          /* already running: the new copy just exits */
         Sleep(250);
     }
-    update_cleanup(updated);
+    if (update_apply_pending(updated)) {
+        CloseHandle(app_mutex);                        /* the new version takes over from here */
+        return 0;
+    }
 
     if (!load_config()) return 0;
     if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) return 1;
